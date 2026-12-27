@@ -1,24 +1,32 @@
 #!/usr/bin/env bash
 # Build a fastboot-flashable HyperOS super.img for the OnePlus 9 Pro (lemonadep).
 #
-# HyperOS donor supplies system/system_ext/product; the ColorOS 16 build supplies
-# the hardware side (vendor, odm, my_*) and the boot chain. Both must come from
-# the SAME generation as the critical firmware already on the device: abl/tz/hyp/
+# HyperOS donor (3 or 4, global or CN) supplies system/system_ext/product; the
+# BrinaOS ColorOS build supplies the hardware side (vendor, odm, my_*) and the
+# boot chain. A HyperOS 4 / Android 17 donor needs a BrinaOS 17 build: the
+# pieces Android 17 dropped for this vendor are taken from its system side.
+#
+# The boot chain must match the critical firmware already on the device: abl/tz/hyp/
 # keymaster refuse fastboot writes, so a mismatched boot chain gives splash ->
 # fastboot and looks exactly like an AVB rejection.
 #
 # Usage:
 #   ./make_rom.sh <brinaos-ota.zip|IMAGES-dir> <hyperos-donor.zip|dir>
-#   ./make_rom.sh                                  # use the defaults below
+#   ./make_rom.sh "" <hyperos-donor>               # ColorOS side from $BRINA (~/BrinaOS)
 #   SKIP_PORT=1 ./make_rom.sh                      # repack super only
 #   EXTRACT_ONLY=1 ./make_rom.sh ...               # just fill the input cache
+#   DEBLOAT=1                                      # drop product/data-app
+#   RELEASE=1                                      # authenticated adb, not debuggable
+#   DENSITY=560                                    # override the logical density
+#   OTATOOLS=dir                                   # aapt2, apksigner, secilc, simg2img
 #
 # Each build lands in its own out_hos/run-N/, with out_hos/latest pointing at
 # the newest, so a run can never overwrite the last known-good super.img.
 # SKIP_PORT=1 repacks the newest run in place instead of starting a new one.
 #
-# Both args take an OTA zip, a payload.bin, or a dir of extracted images.
-# Arg 1 is the ColorOS 16 side and must be BrinaOS's OWN output -- its ota_full
+# Both args take an OTA zip, a payload.bin, or a dir of extracted images; the
+# donor may also be a Xiaomi fastboot .tgz.
+# Arg 1 is the ColorOS side and must be BrinaOS's OWN output -- its ota_full
 # zip or its IMAGES dir -- not a stock OnePlus OTA: the port needs the vendor,
 # odm and my_* that BrinaOS built. A zip is extracted once into cos_img/<name>/
 # and reused, so only the first run pays for it.
@@ -78,12 +86,16 @@ esac
 banner
 
 # Positional args win over the environment, which wins over these defaults.
-COS=${1:-${COS:-/home/brina/BrinaOS/out/target/product/OnePlus9Pro/IMAGES}}
-DONOR=${2:-${DONOR:-/home/brina/13.zip}}
+BRINA=${BRINA:-$HOME/BrinaOS}
+COS=${1:-${COS:-$BRINA/out/target/product/OnePlus9Pro/IMAGES}}
+DONOR=${2:-${DONOR:-}}
+export OTATOOLS=${OTATOOLS:-$BRINA/otatools}
 WORK=${WORK:-$B/work_cos}
 RUNS=${RUNS:-$B/out_hos}
 OUT=${OUT:-}
 SLOT=${SLOT:-b}
+case "$SLOT" in a|b) ;; *) die "SLOT must be a or b, not '$SLOT'" ;; esac
+SUPER_SIZE=11190403072
 EROFS=$B/bin/Linux/x86_64
 FLASHER_TPL=${FLASHER_TPL:-/mnt/c/Users/gameb/Downloads/fastbootflasher-v3-20260203.zip}
 
@@ -97,14 +109,22 @@ FW_PARTS="boot dtbo vendor_boot vbmeta vbmeta_system vbmeta_vendor"
 STUB_PARTS=${STUB_PARTS:-my_stock}
 PASSTHRU="my_product my_engineering my_stock my_carrier my_region my_bigball my_heytap my_manifest my_company my_preload"
 
-[ -e "$COS" ] || die "ColorOS 16 side not found: $COS" \
+[ -e "$COS" ] || die "ColorOS side not found: $COS" \
   "arg 1 takes BrinaOS's ota_full zip, a payload.bin, or its IMAGES dir."
-[ -e "$DONOR" ] || die "HyperOS donor not found: $DONOR" \
-  "arg 2 takes a donor OTA zip, a payload.bin, or a dir of extracted images."
+# The donor is only read by the port step.
+if [ -z "${SKIP_PORT:-}${EXTRACT_ONLY:-}" ]; then
+  [ -n "$DONOR" ] || die "no HyperOS donor given" "usage: ./make_rom.sh <coloros side> <hyperos donor>"
+  [ -e "$DONOR" ] || die "HyperOS donor not found: $DONOR" \
+    "arg 2 takes an OTA zip, a fastboot .tgz, a payload.bin, or a dir of images."
+fi
+for t in python3 unzip zip readelf bc; do
+  command -v "$t" >/dev/null || die "missing host tool: $t" "run ./requirements.sh"
+done
 
 # Everything the build packs plus the six images the flasher writes, so one
 # extraction serves both and the flash FwDir is just the resolved COS dir.
-COS_PARTS="vendor odm $PASSTHRU boot dtbo vendor_boot vbmeta vbmeta_system vbmeta_vendor"
+# system/system_ext/product are not shipped, they feed the Android 17 bridge.
+COS_PARTS="vendor odm system system_ext product $PASSTHRU boot dtbo vendor_boot vbmeta vbmeta_system vbmeta_vendor"
 
 have_all() { for c in $COS_PARTS; do [ -e "$1/$c.img" ] || return 1; done; return 0; }
 
@@ -125,18 +145,18 @@ if [ ! -d "$COS" ]; then
     fi
     "$B/bin/Linux/x86_64/payload-dumper-go" \
       -p "$(echo $COS_PARTS | tr ' ' ,)" -o "$COS" "$PAYLOAD" >/dev/null
-    if [ "$PAYLOAD" = "$COS/payload.bin" ]; then rm -f "$PAYLOAD"; fi
+    if [ "$PAYLOAD" = "$COS/payload.bin" ] && [ "$PAYLOAD" != "$SRC" ]; then rm -f "$PAYLOAD"; fi
     have_all "$COS" || die "extraction is missing images in $COS"
     touch "$COS/.complete"
   fi
 fi
 
-for i in vendor odm; do
+for i in $COS_PARTS; do
   [ -e "$COS/$i.img" ] || die "$COS has no $i.img -- is this really BrinaOS's output?"
 done
 
 note "coloros side" "$COS"
-note "hyperos donor" "$DONOR"
+note "hyperos donor" "${DONOR:-(not needed)}"
 [ -z "${EXTRACT_ONLY:-}" ] || {
   printf "\n    %sEXTRACT_ONLY set - stopping after input resolution.%s\n" "$DIM" "$OFF"
   exit 0; }
@@ -152,7 +172,9 @@ mkdir -p "$TMPDIR"
 # One folder per run: a build can never overwrite the last known-good super.
 if [ -n "${SKIP_PORT:-}" ]; then
   if [ -z "$OUT" ]; then
-    OUT=$(ls -d "$RUNS"/run-* 2>/dev/null | sort -V | tail -1 || true)
+    # newest run that got as far as ported images; a failed one has none
+    OUT=$(ls "$RUNS"/run-*/product.img 2>/dev/null | sort -V | tail -1 || true)
+    OUT=${OUT%/product.img}
   fi
   [ -n "$OUT" ] && [ -d "$OUT" ] || die \
     "SKIP_PORT=1 repacks a previous run, but none exists under $RUNS" \
@@ -163,11 +185,10 @@ else
     OUT=$RUNS/run-$n
   fi
 fi
-mkdir -p "$OUT"
-ln -sfn "$OUT" "$RUNS/latest"
+mkdir -p "$OUT" "$RUNS"
 note "output" "$OUT"
 
-say "Good Graces" "staging the ColorOS 16 hardware side"
+say "Good Graces" "staging the ColorOS hardware side"
 mkdir -p "$B/cos_stock" "$B/cos_passthru" "$OUT"
 ln -sf "$COS/vendor.img" "$B/cos_stock/vendor.img"
 ln -sf "$COS/odm.img"    "$B/cos_stock/odm.img"
@@ -180,7 +201,21 @@ if [ -z "${SKIP_PORT:-}" ]; then
   # an already-assembled tree on a rerun.
   python3 "$B/port.py" \
     --stock "$B/cos_stock" --hyperos "$DONOR" \
-    --work "$WORK" --out "$OUT" --name "HyperOS-OP9P" --no-zip
+    --bridge "$COS" --work "$WORK" --out "$OUT" --no-zip --skip-hw-pack \
+    ${DENSITY:+--density "$DENSITY"} ${DEBLOAT:+--debloat} ${RELEASE:+--no-debuggable}
+fi
+
+# What port.py found in the donor; runs from before HyperOS 4 have no such file.
+info() { sed -n "s/^$1=//p" "$OUT/rom-info.txt" 2>/dev/null || true; }
+ROM_VER=$(info version); ROM_MAJOR=$(info major); ROM_REGION=$(info region)
+ROM_NAME="HyperOS ${ROM_VER#OS}"
+FILE_TAG=$(printf '%s' "${ROM_VER:-port}" | tr -c 'A-Za-z0-9._-' '_')
+note "donor rom" "$ROM_NAME  (${ROM_REGION:-?}, android $(info android))"
+if [ "$ROM_REGION" = China ]; then
+  note "heads up" "this is a CN donor: no Google services out of the box"
+fi
+if [ -n "$ROM_MAJOR" ] && [ "$ROM_MAJOR" != 4 ]; then
+  note "heads up" "donor is not HyperOS 4"
 fi
 
 # Use the pristine ColorOS vendor/odm rather than port.py's repack: they are
@@ -188,25 +223,45 @@ fi
 ln -sf "$COS/vendor.img" "$OUT/vendor.img"
 ln -sf "$COS/odm.img"    "$OUT/odm.img"
 
-for p in $STUB_PARTS; do
+make_stub() {
+  local p=$1 W=$B/stub_work/$1 d
   say "Skinny Dipping" "stripping $p down to a skeleton"
-  W=$B/stub_work/$p
   rm -rf "$W"; mkdir -p "$W" "$B/stubs"
-  "$EROFS/extract.erofs" -i "$COS/$p.img" -x -s -f -o "$W" >/dev/null 2>&1
-  for d in app del-app media non_overlay lib lib64 priv-app; do rm -rf "$W/$p/$d"; done
+  "$EROFS/extract.erofs" -i "$COS/$p.img" -x -s -f -o "$W" >/dev/null 2>&1 \
+    || die "could not unpack $COS/$p.img"
+  for d in app del-app media non_overlay lib lib64 priv-app overlay opex cust_ram product_overlay decouping_wallpaper; do rm -rf "${W:?}/$p/$d"; done
   mkdir -p "$W/$p/app"
-  "$EROFS/mkfs.erofs" -zlz4hc,0 --mount-point="/$p" --product-out="$W" \
+  "$EROFS/mkfs.erofs" -b4096 -zlz4hc,0 --mount-point="/$p" --product-out="$W" \
     --fs-config-file="$W/config/${p}_fs_config" \
     --file-contexts="$W/config/${p}_file_contexts" \
     "$B/stubs/$p.img" "$W/$p" >/dev/null
   ln -sf "$B/stubs/$p.img" "$B/cos_passthru/$p.img"
   tick "$(printf '%s: %s -> %s bytes' "$p" \
           "$(stat -Lc%s "$COS/$p.img")" "$(stat -Lc%s "$B/stubs/$p.img")")"
-done
+}
+for p in $STUB_PARTS; do make_stub "$p"; done
+
+# HyperOS 4 global is big. lpmake aligns every partition to 1 MiB, so keep some
+# slack rather than filling super to the byte.
+packed_size() {
+  local t=0 p
+  for p in system system_ext product vendor odm; do t=$((t + $(stat -Lc%s "$OUT/$p.img"))); done
+  for p in $PASSTHRU; do t=$((t + $(stat -Lc%s "$B/cos_passthru/$p.img"))); done
+  echo "$t"
+}
+LIMIT=$((SUPER_SIZE - 32 * 1024 * 1024))
+if [ "$(packed_size)" -gt $LIMIT ]; then
+  case " $STUB_PARTS " in *" my_product "*) ;; *) make_stub my_product ;; esac
+fi
+over=$(( $(packed_size) - LIMIT ))
+if [ $over -gt 0 ]; then
+  die "the port is $((over / 1048576)) MiB too big for super" \
+    "rebuild with DEBLOAT=1 to drop product/data-app (the preinstalled apps)."
+fi
 
 say "Please Please Please" "packing super.img"
 SLOT=$SLOT OUT=$OUT STOCK=$B/cos_passthru SUPER_OUT=$OUT/super.img \
-PASSTHRU="$PASSTHRU" "$B/build_super.sh" 2>&1 | grep -vE "Invalid sparse|liblp\]Partition"
+PASSTHRU="$PASSTHRU" "$B/build_super.sh" 2>&1 | { grep -vE "Invalid sparse|liblp\]Partition" || true; }
 
 say "Sharpest Tool" "verifying the super metadata"
 python3 "$B/verify_super.py" "$OUT/super.img" | tail -4
@@ -219,6 +274,8 @@ for f in $FW_PARTS; do
   cp -f --remove-destination "$COS/$f.img" "$OUT/$f.img"
 done
 tick "$(echo $FW_PARTS | wc -w) firmware images staged"
+
+ZIP=$OUT/HyperOS-OP9P-$FILE_TAG-slot$SLOT-flasher.zip
 
 # Wrap it all in the fastboot-flasher template so the ROM installs itself.
 if [ -f "$FLASHER_TPL" ]; then
@@ -247,7 +304,7 @@ if [ -f "$FLASHER_TPL" ]; then
   # COMPATIBLE is matched against `fastboot getvar product`, which on this
   # device is the SoC name (lahaina), not the model.
   cat > "$PKG/config.txt" <<CFG
-DEVICE=OnePlus 9 Pro (lemonadep) - HyperOS 3
+DEVICE=OnePlus 9 Pro (lemonadep) - $ROM_NAME
 COMPATIBLE=lahaina
 PRELOADER=
 DISABLE_VERITY=true
@@ -265,7 +322,7 @@ echo "Waiting for first boot to apply 120 Hz..."
 "$SCRIPT_PATH/tools/linux/adb" wait-for-device >/dev/null 2>&1
 for i in $(seq 1 40); do
     sleep 10
-    if [ "$("$SCRIPT_PATH/tools/linux/adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '')" = "1" ]; then
+    if [ "$("$SCRIPT_PATH/tools/linux/adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
         "$SCRIPT_PATH/tools/linux/adb" shell settings put system peak_refresh_rate 120 >/dev/null 2>&1
         "$SCRIPT_PATH/tools/linux/adb" shell settings put system min_refresh_rate 60 >/dev/null 2>&1
         echo "120 Hz applied."
@@ -291,7 +348,6 @@ for /l %%i in (1,1,40) do (
 :hyperos_done
 POST
 
-  ZIP=$OUT/HyperOS-OP9P-slot$SLOT-flasher.zip
   rm -f "$ZIP"
   ( cd "$PKG" && zip -r -q "$ZIP" . )
   rm -rf "$PKG"
@@ -300,11 +356,14 @@ else
   printf "    %sflasher template not found at %s - skipping zip%s\n" "$DIM" "$FLASHER_TPL" "$OFF"
 fi
 
+# Only a finished build becomes "latest".
+ln -sfn "$OUT" "$RUNS/latest"
+
 printf "\n  %s.:*+--+*:.%s  %sthat's that me espresso%s  %s.:*+--+*:.%s\n" \
        "$SOFT" "$OFF" "$BLD$HOT" "$OFF" "$SOFT" "$OFF"
 note "rom ready" "$OUT/super.img  (slot $SLOT)"
-if [ -f "$OUT/HyperOS-OP9P-slot$SLOT-flasher.zip" ]; then
-  note "installer" "$OUT/HyperOS-OP9P-slot$SLOT-flasher.zip  (unzip, run installer.bat)"
+if [ -f "$ZIP" ]; then
+  note "installer" "$ZIP  (unzip, run installer.bat)"
 fi
 note "or flash" "flash-op9p.ps1 -Super $OUT/super.img -FwDir $OUT -Slot $SLOT"
 printf "\n"

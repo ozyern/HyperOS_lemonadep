@@ -1,24 +1,30 @@
 # HyperOS → OnePlus 9 Pro (lemonadep) fastboot ROM builder
 
-Builds a fastboot-flashable `super.img` that boots HyperOS 3 on a OnePlus 9 Pro,
-by pairing a HyperOS donor's **system side** with a ColorOS 16 **hardware side**.
+Builds a fastboot-flashable `super.img` for a OnePlus 9 Pro by pairing a HyperOS
+donor's **system side** with a BrinaOS (ColorOS) **hardware side**.
 
-Confirmed booting 2026-08-21: ishtar (Xiaomi 13 Ultra) donor + ColorOS 16
-vendor/odm/boot chain.
+| Donor | Hardware side | Status |
+|---|---|---|
+| HyperOS 3, ishtar (Xiaomi 13 Ultra) | BrinaOS / ColorOS 16 | confirmed booting 2026-08-21 |
+| HyperOS 4 global (Android 17) | BrinaOS / ColorOS 17 | builds; **not yet booted on a phone** |
 
 ## Build
 
     ./make_rom.sh <brinaos-ota.zip|IMAGES-dir> <hyperos-donor.zip|dir>
-    ./make_rom.sh                    # same, using the built-in defaults
-    SKIP_PORT=1 ./make_rom.sh        # repack super only, after editing work_cos/
+    SKIP_PORT=1 ./make_rom.sh        # repack super only, from the newest run's images
     EXTRACT_ONLY=1 ./make_rom.sh ... # just fill the input cache, build nothing
 
 Two zips in, ROM out, same as `sudo ./brina.sh <base.zip> <donor.zip>`:
 
-    ./make_rom.sh /home/brina/BrinaOS/out/16.0.9.403/ota_full-LE2123_*.zip                   /home/brina/13.zip
+    ./make_rom.sh ~/BrinaOS/out/17.0.2.302/ota_full-LE2123_<build>.zip ~/hyperos4-global.zip
+    ./make_rom.sh "" ~/hyperos4-global.zip     # use BrinaOS's IMAGES dir
+
+The donor can be a recovery/OTA zip, a fastboot `.tgz`, a `payload.bin` or a dir
+of images. A global build's version ends in `MIXM` (`OS4.0.6.0.XPCMIXM`); the
+script prints the region it found and warns about a CN one.
 
 Arg 1 must be BrinaOS's OWN output, not a stock OnePlus OTA -- the port needs
-the ColorOS 16 vendor/odm/my_* that BrinaOS built. Its `ota_full` zip carries
+the vendor/odm/my_* that BrinaOS built. Its `ota_full` zip carries
 all of that plus the whole boot chain, so one file is the entire hardware side
 and the flasher's `-FwDir`; `make_rom.sh` prints the path to use. BrinaOS's
 `out/target/product/OnePlus9Pro/IMAGES` dir works too and skips the extraction.
@@ -33,7 +39,7 @@ Every build gets its own folder and `out_hos/latest` points at the newest:
 
     out_hos/run-1/super.img
     out_hos/run-2/super.img
-    out_hos/latest -> run-2
+    out_hos/latest -> run-2      # moves only when a build finishes
 
 So a fresh run can never overwrite the last super.img you know boots.
 `SKIP_PORT=1` repacks the newest run in place rather than starting a new one.
@@ -47,7 +53,10 @@ Wiped: `work_cos`, `cos_stock`, `cos_passthru`, `stub_work`, `stubs`. Kept:
 Old runs are never pruned automatically -- delete them yourself; each holds
 ~6 GB of images plus an 11 GB super.
 
-Overridable: `COS` (ColorOS IMAGES dir), `DONOR` (donor images), `WORK`, `OUT`, `SLOT`.
+Overridable: `BRINA` (BrinaOS checkout, default `~/BrinaOS`), `COS`, `DONOR`,
+`WORK`, `OUT`, `SLOT`, `DENSITY` (default 560), `OTATOOLS` (default
+`$BRINA/otatools`; supplies aapt2, apksigner, secilc).
+`DEBLOAT=1` drops `product/data-app`, `RELEASE=1` ships authenticated adb.
 
     ./vet_donor.sh <donor.zip>    # check a donor BEFORE a full build
 
@@ -59,6 +68,32 @@ Add `-SuperOnly` **only** when the device already carries a matching boot chain.
 `windows/capture.sh` pulls logcat, crash buffer, `avc: denied` and tombstones
 from a device stuck in a bootloop.
 
+## HyperOS 4 / Android 17
+
+The vendor is Android 11 (VNDK 30, FCM level 5, sepolicy 30.0). Android 17 donors
+dropped what it depends on. `lib/legacy_bridge.py` copies each piece from the
+system side of the BrinaOS build, and only when the donor lacks it. That build
+must therefore be on the **same Android version** as the donor.
+
+| Missing in the donor | Without it |
+|---|---|
+| VNDK 30 apex + manifest entry | vendor HALs do not link |
+| `hwservicemanager`, HIDL allocator | no HIDL HAL can register |
+| sepolicy `30.0` mapping | first stage init cannot load a policy |
+| FCM level 5 matrix | VINTF check fails |
+| 32-bit runtime (`/system/lib`, `linker`, runtime apex) | the audio HAL is 32-bit: audioserver never starts, Watchdog reboot loop |
+| HIDL boot marker | slot goes unbootable after 7 boots |
+
+It also patches `netd` (hotspot on kernels without `close_range`) and two QTI
+libraries that wait forever for an AIDL `qspmhal`.
+
+The vendor policy uses ColorOS-only SELinux types, which no Xiaomi donor defines.
+They are declared next to the mapping, and the combined policy is compiled on the
+host with `secilc`, so a policy that would bootloop fails the build instead.
+
+Super is 10.4 GiB. When the port does not fit, `my_product` is reduced to a
+skeleton as well; if that is not enough the build stops and suggests `DEBLOAT=1`.
+
 ## Two things that will bite you
 
 **1. The boot chain must match the firmware already on the device.**
@@ -67,7 +102,8 @@ from a device stuck in a bootloop.
 is a no-op. So `boot`/`dtbo`/`vendor_boot`/`vbmeta`/`super` must all come from the
 same build as that fixed firmware. A mismatch gives splash → fastboot and looks
 exactly like an AVB rejection. Check what the phone actually runs before flashing.
-Tell-tale: OOS14 `dtbo` is 25.1 MB, ColorOS 16 `dtbo` is 4.79 MB.
+`dtbo` size only tells OOS14 (25.1 MB) from ColorOS 16 (4.79 MB);
+BrinaOS 17 ships a 25.1 MB one as well.
 
 **2. `ro.product.cpu.abilist32` must be empty** (`port.py:apply_zygote_abi_fix`).
 The vendor advertises 32-bit ABIs but `ro.zygote=zygote64` starts only one zygote,
@@ -82,12 +118,13 @@ and VNDK (the donor already ships `com.android.vndk.v30.apex`).
 
 ## Layout
 
-    port.py           donor system side + stock vendor/odm -> 5 EROFS images
+    port.py           donor system side + stock vendor/odm -> EROFS images
                       applies the ABI fix and (default) ro.debuggable=1
     make_rom.sh       one-command driver: port -> my_stock skeleton -> super
+    lib/legacy_bridge.py  Android 17 on the Android 11 vendor, see above
     build_super.sh    lpmake packer (OP9P geometry, virtual A/B, 11190403072 B)
     verify_super.py   parse and sanity-check LP metadata
-    vet_donor.sh      donor triage: 32-bit runtime, VNDK apexes, hwservicemanager
+    vet_donor.sh      donor triage: version, region, size, what gets bridged
     fixes/            build.prop fragments (only system.build.prop is wired)
     RES/              optional overlays copied into the ported tree
     lib/ bin/ tools/  python deps, erofs tools, lpmake
@@ -96,5 +133,5 @@ and VNDK (the donor already ships `com.android.vndk.v30.apex`).
 exist. `my_stock` is rebuilt as a skeleton (2.8 GB → ~221 KB) because the port
 does not otherwise fit in super; its `build.prop`/`etc`/`applist` are kept.
 
-`--no-debuggable` ships authenticated adb. Leave it on while porting: flashing
+`RELEASE=1` (`port.py --no-debuggable`) ships authenticated adb. Do not use it while porting: flashing
 wipes userdata, so there is no adb key and a boot failure is otherwise blind.

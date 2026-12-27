@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs deps for Arch/Debian/Ubuntu/Fedora and fetches payload-dumper-rust
-# (optional; the porter has a built-in fallback). Run before ./port.sh.
+# (optional; the porter has a built-in fallback). Run before ./make_rom.sh or ./port.sh.
 
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -25,17 +25,17 @@ install_packages() {
     echo "== detected: $id_line =="
     case "$id_line" in
         *arch*|*manjaro*|*cachyos*|*endeavour*)
-            $SUDO pacman -Sy --needed --noconfirm python aria2 curl unzip zip tar
+            $SUDO pacman -Sy --needed --noconfirm python aria2 curl unzip zip tar bc binutils android-tools
             ;;
         *debian*|*ubuntu*|*mint*|*pop*)
             $SUDO apt-get update
-            $SUDO apt-get install -y python3 aria2 curl unzip zip tar
+            $SUDO apt-get install -y python3 aria2 curl unzip zip tar bc binutils android-sdk-libsparse-utils
             ;;
         *fedora*|*rhel*|*centos*)
-            $SUDO dnf install -y python3 aria2 curl unzip zip tar
+            $SUDO dnf install -y python3 aria2 curl unzip zip tar bc binutils android-tools
             ;;
         *)
-            echo "unsupported distro; install manually: python3 aria2 curl unzip zip tar"
+            echo "unsupported distro; install manually: python3 aria2 curl unzip zip tar bc binutils simg2img"
             return 1
             ;;
     esac
@@ -70,4 +70,4 @@ install_payload_dumper() {
 install_packages
 install_payload_dumper
 chmod +x "$HERE/bin/Linux/x86_64/mkfs.erofs" "$HERE/bin/Linux/x86_64/extract.erofs" 2>/dev/null || true
-echo "== requirements installed. now run:  ./port.sh --stock <op13-rom> --hyperos <hyperos-rom> =="
+echo "== requirements installed. now run:  ./make_rom.sh <coloros side> <hyperos donor>   (OnePlus 9 Pro) =="

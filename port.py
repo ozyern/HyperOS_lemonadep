@@ -5,25 +5,33 @@ The target hardware side (vendor + odm) comes from a OnePlus 9 Pro stock ROM.
 The Android/HyperOS side (system + system_ext + product, plus optional mi_ext)
 comes from the donor HyperOS ROM.
 
+Donors: HyperOS 3 (Android 15/16) and HyperOS 4 (Android 17), global or CN.
+Android 17 donors need --bridge, see lib/legacy_bridge.py.
+
 This intentionally avoids OnePlus 13-specific display/FOD/attestation patches.
 Target-specific hardware quirks should be added as overlays under RES/ only
 when verified on the OnePlus 9 Pro.
 """
 
 import argparse
+import glob
 import io
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "lib"))
 import payload_extractor  # noqa: E402
 from erofs_config import sync_config  # noqa: E402
+import legacy_bridge  # noqa: E402
+import lp  # noqa: E402
 
 TARGET_NAME = "OnePlus 9 Pro"
 TARGET_HINTS = ("OnePlus9Pro", "lemonadep", "LE2120", "LE2121", "LE2123", "LE2125")
@@ -36,6 +44,11 @@ EROFS_BIN = os.path.join(HERE, "bin", "Linux", "x86_64")
 MKFS = os.path.join(EROFS_BIN, "mkfs.erofs")
 EXTRACT = os.path.join(EROFS_BIN, "extract.erofs")
 FIXES_DIR = os.path.join(HERE, "fixes")
+BRIDGE_PARTS = ("system", "system_ext", "product")
+# QHD+ panel. A 1080p/1.2K donor's own density would render everything tiny.
+DEFAULT_DENSITY = 560
+REGIONS = {"MI": "Global", "EU": "EEA", "IN": "India", "ID": "Indonesia", "RU": "Russia",
+           "TR": "Turkey", "TW": "Taiwan", "JP": "Japan", "CN": "China"}
 
 
 def log(msg):
@@ -76,7 +89,7 @@ def write_lines(path, lines):
 def download(url, dst_dir, label):
     os.makedirs(dst_dir, exist_ok=True)
     clean = url.lower().split("?", 1)[0]
-    ext = ".bin" if clean.endswith(".bin") else ".zip"
+    ext = next((e for e in (".bin", ".tgz", ".tar.gz") if clean.endswith(e)), ".zip")
     out = os.path.join(dst_dir, label + "_download" + ext)
     if shutil.which("aria2c"):
         run(["aria2c", "-c", "-x", "16", "-s", "16", "-o", os.path.basename(out), "-d", dst_dir, url])
@@ -106,11 +119,60 @@ def unzip_input(zip_path, dst_dir, label):
         return out
 
 
+def otatool(name):
+    """Find a host tool on PATH, else in $OTATOOLS (BrinaOS ships a full set)."""
+    root = os.environ.get("OTATOOLS", "")
+    bundled = os.path.join(root, "bin", name)
+    if root and os.access(bundled, os.X_OK):
+        return bundled
+    return shutil.which(name)
+
+
+def untar_input(path, dst_dir, label):
+    """Xiaomi fastboot ROM (.tgz): partitions live inside images/super.img."""
+    out = os.path.join(dst_dir, label + "_tgz")
+    os.makedirs(out, exist_ok=True)
+    log("unpacking fastboot ROM " + os.path.basename(path))
+    supers = []
+    with tarfile.open(path, "r|*") as t:
+        for m in t:
+            base = os.path.basename(m.name)
+            if m.isfile() and re.fullmatch(r"super\.img(\.\d+)?", base):
+                dst = os.path.join(out, base)
+                with t.extractfile(m) as src, open(dst, "wb") as fh:
+                    shutil.copyfileobj(src, fh, 1 << 22)
+                supers.append(dst)
+    if not supers:
+        die(f"{label}: no super.img in {os.path.basename(path)}; is it a fastboot ROM?")
+    supers.sort(key=lambda x: int(x.rsplit(".", 1)[1]) if x[-1].isdigit() else -1)
+    raw = supers[0]
+    with open(raw, "rb") as fh:
+        sparse = fh.read(4) == b"\x3a\xff\x26\xed"
+    if sparse:
+        tool = otatool("simg2img")
+        if not tool:
+            die("simg2img is needed for a fastboot ROM donor (run ./requirements.sh)")
+        raw = os.path.join(out, "super.raw")
+        run([tool] + supers + [raw], quiet=True)
+        for x in supers:
+            os.remove(x)
+    elif len(supers) > 1:
+        die(f"{label}: super is split into raw chunks, which is not supported")
+    try:
+        lp.extract(raw, out, FROM_HYPEROS_REQUIRED + FROM_HYPEROS_OPTIONAL)
+    except ValueError as e:
+        die(f"{label}: {e}")
+    os.remove(raw)
+    return out
+
+
 def resolve_input(src, dst_dir, label):
     local = download(src, dst_dir, label) if src.startswith(("http://", "https://")) else src
     if os.path.isdir(local):
         return local
     low = local.lower()
+    if low.endswith((".tgz", ".tar.gz")):
+        return untar_input(local, dst_dir, label)
     if low.endswith(".zip"):
         return unzip_input(local, dst_dir, label)
     if os.path.basename(local) == "payload.bin" or low.endswith(".bin"):
@@ -168,6 +230,13 @@ def unpack_erofs(img, out_dir):
     run([EXTRACT, "-i", img, "-x", "-s", "-f", "-o", out_dir], quiet=True)
 
 
+def unpack_all(jobs):
+    """Unpack [(img, out_dir)] a few at a time; they are separate trees."""
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for f in [pool.submit(unpack_erofs, img, out) for img, out in jobs]:
+            f.result()
+
+
 def tree_text(root, names=("build.prop",)):
     chunks = []
     for base, _dirs, files in os.walk(root):
@@ -204,10 +273,12 @@ def merge_tree(src, dst):
     for name in os.listdir(src):
         s = os.path.join(src, name)
         d = os.path.join(dst, name)
-        if os.path.isdir(s):
+        if os.path.isdir(s) and not os.path.islink(s):
             merge_tree(s, d)
         else:
             os.makedirs(os.path.dirname(d), exist_ok=True)
+            if os.path.lexists(d) and not os.path.isdir(d):
+                os.remove(d)
             shutil.move(s, d)
     shutil.rmtree(src, ignore_errors=True)
 
@@ -295,6 +366,7 @@ def apply_zygote_abi_fix(system_bp):
         ("ro.product.cpu.abilist64", "arm64-v8a"),
     ):
         prop_set(system_bp, key, value)
+        prop_set(system_bp, key.replace("ro.product", "ro.system.product"), value)
 
 
 def apply_debuggable(system_bp):
@@ -349,7 +421,7 @@ def _xml_set_int(text, name, value):
 def apply_display_fixes(work):
     """Undo two pieces of donor-specific display config.
 
-    The donor is ishtar (Xiaomi 13 Ultra): centre punch-hole, and a MIUI
+    Every Xiaomi donor so far has a centre punch-hole and a MIUI
     device_features file that defaults the panel to 60 Hz.
 
     1. product/overlay/DevicesAndroidOverlay.apk is the donor's framework-res
@@ -373,6 +445,18 @@ def apply_display_fixes(work):
         log("      removed donor framework RRO: product/overlay/DevicesAndroidOverlay.apk")
     else:
         log("      donor framework RRO not present; nothing to remove")
+
+    # Newer donors may carry the cutout in a differently named overlay. Those
+    # hold more than the cutout, so report them; the port RRO outranks them.
+    cutout = b"config_mainBuiltInDisplayCutout"
+    for apk in sorted(glob.glob(os.path.join(product, "overlay", "**", "*.apk"), recursive=True)):
+        try:
+            with zipfile.ZipFile(apk) as z:
+                arsc = z.read("resources.arsc")
+        except (KeyError, zipfile.BadZipFile):
+            continue
+        if cutout in arsc or cutout.decode().encode("utf-16-le") in arsc:
+            log("      note: %s also sets a display cutout" % os.path.relpath(apk, work))
 
     feat_dir = os.path.join(product, "etc", "device_features")
     if not os.path.isdir(feat_dir):
@@ -418,31 +502,54 @@ BIOMETRIC_FEATURES_XML = """<?xml version="1.0" encoding="utf-8"?>
 OVERLAYS_DIR = os.path.join(HERE, "overlays")
 
 
+def build_overlay(src, work):
+    """Compile overlays/<name>/ against the donor's framework and sign it."""
+    aapt2, signer = otatool("aapt2"), otatool("apksigner")
+    keys = os.path.join(os.environ.get("OTATOOLS", ""), "key")
+    pk8, pem = os.path.join(keys, "testkey.pk8"), os.path.join(keys, "testkey.x509.pem")
+    if not (aapt2 and signer and os.path.exists(pk8) and os.path.exists(pem)):
+        return None
+    tmp = os.path.join(work, "_overlay")
+    os.makedirs(tmp, exist_ok=True)
+    name = os.path.basename(src)
+    res, raw = os.path.join(tmp, name + ".zip"), os.path.join(tmp, name + "-unsigned.apk")
+    apk = os.path.join(tmp, name + ".apk")
+    fw = os.path.join(work, "system", "system", "framework", "framework-res.apk")
+    run([aapt2, "compile", "--dir", os.path.join(src, "res"), "-o", res], quiet=True)
+    run([aapt2, "link", "--auto-add-overlay", "-I", fw, "--manifest",
+         os.path.join(src, "AndroidManifest.xml"), "--min-sdk-version", "30",
+         "--target-sdk-version", "35", "-o", raw, res], quiet=True)
+    run([signer, "sign", "--key", pk8, "--cert", pem, "--out", apk, raw], quiet=True)
+    return apk
+
+
 def install_overlays(work):
     """Install our own RRO overlays into system_ext/overlay.
 
     Static RRO priority is by partition (system < vendor < odm < product <
     system_ext), so an overlay here outranks every HyperOS overlay -- including
     DevicesAndroidOverlay in /product, which is what buries the correct cutout.
-    These are built by tools/apk (aapt2 + apksigner) and signed with
-    tools/apk/op9p.keystore; /product and /system_ext are system partitions, so
-    a self-signed RRO is accepted there.
+    /system_ext is a system partition, so a self-signed RRO is accepted there.
+
+    A prebuilt overlays/<name>/*.apk is used as is; otherwise it is built from
+    source with aapt2 + apksigner from PATH or $OTATOOLS.
     """
-    if not os.path.isdir(OVERLAYS_DIR):
-        return
-    apks = []
-    for root, _dirs, files in os.walk(OVERLAYS_DIR):
-        for f in files:
-            if f.endswith(".apk"):
-                apks.append(os.path.join(root, f))
-    if not apks:
-        return
     dst = os.path.join(work, "system_ext", "overlay")
-    if not os.path.isdir(dst):
-        os.makedirs(dst)
-    for apk in sorted(apks):
-        shutil.copy2(apk, os.path.join(dst, os.path.basename(apk)))
-        log("      installed system_ext/overlay/" + os.path.basename(apk))
+    for src in sorted(glob.glob(os.path.join(OVERLAYS_DIR, "*", ""))):
+        src = src.rstrip("/")
+        apks = sorted(glob.glob(os.path.join(src, "**", "*.apk"), recursive=True))
+        if not apks:
+            apk = build_overlay(src, work)
+            if not apk:
+                log("      WARNING: %s NOT installed: no prebuilt apk, and aapt2/apksigner/"
+                    "testkey were not found (set OTATOOLS). The camera cutout will be wrong."
+                    % os.path.basename(src))
+                continue
+            apks = [apk]
+        os.makedirs(dst, exist_ok=True)
+        for apk in apks:
+            shutil.copy2(apk, os.path.join(dst, os.path.basename(apk)))
+            log("      installed system_ext/overlay/" + os.path.basename(apk))
 
 
 def apply_biometric_features(work):
@@ -555,6 +662,40 @@ def assemble(work, mi_ext_dir, density=None, debuggable=True):
     install_overlays(work)
 
 
+def rom_info(work):
+    """Identify the donor from its own props: version, region, Android level."""
+    props = {}
+    for rel in ("product/etc/build.prop", "system/system/build.prop"):
+        path = os.path.join(work, rel)
+        for line in read_lines(path) if os.path.exists(path) else []:
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                props.setdefault(k.strip(), v.strip())
+    version = props.get("ro.mi.os.version.incremental", "")
+    # OS4.0.6.0.XPCMIXM -> board letters, 2-letter region, carrier
+    m = re.search(r"\.[A-Z]{3}([A-Z]{2})[A-Z]{2}\b", version)
+    major = re.match(r"(?:OS|V)?(\d+)", version)
+    return {
+        "version": version or "unknown",
+        "major": major.group(1) if major else "unknown",
+        "region": REGIONS.get(m.group(1), m.group(1)) if m else "unknown",
+        "android": props.get("ro.build.version.release", "unknown"),
+        "sdk": props.get("ro.build.version.sdk", "0"),
+        "device": props.get("ro.product.product.device", "unknown"),
+    }
+
+
+def debloat(work):
+    """Drop /product/data-app: preloads the user can uninstall anyway."""
+    path = os.path.join(work, "product", "data-app")
+    if os.path.isdir(path):
+        for name in sorted(os.listdir(path)):
+            log("      removed product/data-app/" + name)
+        shutil.rmtree(path)
+    else:
+        log("      no product/data-app in this donor")
+
+
 def apply_res(work, res_dir):
     if not os.path.isdir(res_dir):
         return
@@ -569,7 +710,7 @@ def pack_partition(work, part, out_dir, ts):
     img = os.path.join(out_dir, part + ".img")
     fsc = os.path.join(work, "config", part + "_fs_config")
     fc = os.path.join(work, "config", part + "_file_contexts")
-    run([MKFS, "-zlz4hc,0", "-T", str(ts), "--mount-point=/" + part,
+    run([MKFS, "-b4096", "-zlz4hc,0", "-T", str(ts), "--mount-point=/" + part,
          "--product-out=" + work, "--fs-config-file=" + fsc,
          "--file-contexts=" + fc, img, os.path.join(work, part)], quiet=True)
     return img
@@ -592,6 +733,14 @@ def main(argv=None):
     ap.add_argument("--name", default="HyperOS-OnePlus9Pro-port")
     ap.add_argument("--density", type=int, help="override logical LCD density; otherwise auto-detect when possible")
     ap.add_argument("--skip-target-check", action="store_true")
+    ap.add_argument("--bridge", metavar="DIR",
+                    help="dir with the BrinaOS system/system_ext/product images; supplies "
+                         "what an Android 17 donor lacks for this vendor")
+    ap.add_argument("--skip-hw-pack", action="store_true",
+                    help="do not repack vendor/odm; the caller ships the pristine images")
+    ap.add_argument("--skip-policy-check", action="store_true",
+                    help="build even though the combined sepolicy was not verified")
+    ap.add_argument("--debloat", action="store_true", help="remove product/data-app")
     ap.add_argument("--keep-work", action="store_true")
     ap.add_argument("--no-zip", dest="zip", action="store_false",
                     help="skip the images zip; make_rom.sh packs super from the raw images")
@@ -622,31 +771,52 @@ def main(argv=None):
     donor = get_required_images(donor_src, os.path.join(dl, "hyperos_img"), FROM_HYPEROS_REQUIRED, "hyperos")
     mi_ext_img = get_optional_image(donor_src, os.path.join(dl, "hyperos_mi_ext"), "mi_ext")
 
-    log("== unpacking target stock vendor/odm ==")
-    for part in FROM_STOCK:
-        unpack_erofs(stock[part], work)
+    log("== unpacking images ==")
+    jobs = [(stock[p], work) for p in FROM_STOCK]
+    jobs += [(donor[p], work) for p in FROM_HYPEROS_REQUIRED]
+    mi_ext_dir = bridge_dir = None
+    if mi_ext_img:
+        jobs.append((mi_ext_img, work))
+        mi_ext_dir = os.path.join(work, "mi_ext")
+    if args.bridge:
+        bridge_dir = os.path.join(work, "_bridge")
+        hw = get_required_images(args.bridge, None, BRIDGE_PARTS, "bridge")
+        os.makedirs(bridge_dir)
+        jobs += [(hw[p], bridge_dir) for p in BRIDGE_PARTS]
+    unpack_all(jobs)
     validate_target(work, args.skip_target_check)
     stock_density = detect_stock_density(work)
 
-    log("== unpacking HyperOS donor ==")
-    for part in FROM_HYPEROS_REQUIRED:
-        unpack_erofs(donor[part], work)
-    mi_ext_dir = None
-    if mi_ext_img:
-        unpack_erofs(mi_ext_img, work)
-        mi_ext_dir = os.path.join(work, "mi_ext")
-
-    density = args.density or stock_density
+    density = args.density or stock_density or DEFAULT_DENSITY
     assemble(work, mi_ext_dir, density=density, debuggable=args.debuggable)
+    if args.debloat:
+        log("[12] debloating")
+        debloat(work)
+
+    info = rom_info(work)
+    log("donor: HyperOS %(version)s (%(region)s), Android %(android)s, %(device)s" % info)
+    if bridge_dir:
+        log("[13] bridging Android %s to the VNDK 30 vendor" % info["android"])
+        try:
+            legacy_bridge.Bridge(work, bridge_dir, log).run()
+            if not args.skip_policy_check:
+                legacy_bridge.compile_sepolicy(work, bridge_dir, otatool("secilc"), log)
+        except legacy_bridge.BridgeError as e:
+            die(str(e))
+        shutil.rmtree(bridge_dir)
+    elif int(info["sdk"] or 0) >= 37:
+        die("an Android 17 donor cannot boot on this vendor without --bridge")
     apply_res(work, args.res)
 
+    pack = [p for p in PACK if not (args.skip_hw_pack and p in FROM_STOCK)]
     log("== syncing SELinux config ==")
-    for part in PACK:
+    for part in pack:
         sync_config(work, part)
 
     log("== packing images ==")
     ts = int(time.time())
-    imgs = [pack_partition(work, p, out, ts) for p in PACK]
+    imgs = [pack_partition(work, p, out, ts) for p in pack]
+    write_lines(os.path.join(out, "rom-info.txt"), ["%s=%s" % kv for kv in info.items()])
     if args.zip:
         zip_path = os.path.join(out, args.name + ".zip")
         make_zip(imgs, zip_path)

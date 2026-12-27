@@ -9,15 +9,15 @@
   WIPES USERDATA AND METADATA. Switches the active slot (-Slot, default b).
 
 .EXAMPLE
-  .\flash-op9p.ps1 -Super \\wsl.localhost\Ubuntu-26.04\home\brina\hp13\out\super.img
+  .\flash-op9p.ps1 -Super \\wsl.localhost\Ubuntu-26.04\home\<you>\HyperOS_lemonadep\out_hos\run-1\super.img
 .EXAMPLE
   .\flash-op9p.ps1 -Super ...\out_stock\super.img -Label "OOS14 rollback"
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Super,
-    [string]$FwDir   = '\\wsl.localhost\Ubuntu-26.04\home\brina\hp13\work\_inputs\stock_fw_patched',
-    [string]$Stage   = 'C:\Users\gameb\op9p-port\stage',
+    [string]$FwDir   = '',    # default: the folder holding super.img (make_rom.sh stages both)
+    [string]$Stage   = "$env:USERPROFILE\op9p-port\stage",
     [string]$Label   = 'HyperOS port',
     [ValidateSet('a', 'b')][string]$Slot = 'b',
     [switch]$NoCopy,          # flash straight from the UNC path (slower)
@@ -27,7 +27,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$FB = 'C:\Users\gameb\AppData\Local\Android\Sdk\platform-tools\fastboot.exe'
+$FB = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\fastboot.exe"
+if (-not (Test-Path $FB)) {
+    $cmd = Get-Command fastboot.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $FB = $cmd.Source }
+}
 
 function Say  ($m) { Write-Host $m -ForegroundColor Cyan }
 function Warn ($m) { Write-Host $m -ForegroundColor Yellow }
@@ -49,6 +53,7 @@ function GetVar ($name) {
 # ---------------------------------------------------------------- preflight
 if (-not (Test-Path $FB))    { Die "fastboot.exe not found at $FB" }
 if (-not (Test-Path $Super)) { Die "super image not found: $Super" }
+if (-not $FwDir) { $FwDir = Split-Path -Parent (Resolve-Path -LiteralPath $Super).ProviderPath }
 
 Say "== preflight =="
 $devices = (& $FB devices 2>&1 | Out-String).Trim()
@@ -250,5 +255,5 @@ Say "done: $Label flashed."
 Write-Host 'First boot after a port can take several minutes. If it does not boot,'
 Write-Host 'collect evidence before changing anything:'
 Write-Host '  adb logcat > logcat.txt      (if adb comes up)'
-Write-Host '  fastboot getvar current-slot (confirm it stayed on a)'
+Write-Host '  fastboot getvar current-slot (confirm it stayed on the slot you flashed)'
 Write-Host 'Rollback: re-run this script with the stock super.img from out_stock/.'
