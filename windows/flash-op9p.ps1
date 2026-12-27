@@ -37,15 +37,23 @@ function Say  ($m) { Write-Host $m -ForegroundColor Cyan }
 function Warn ($m) { Write-Host $m -ForegroundColor Yellow }
 function Die  ($m) { Write-Host "ERROR: $m" -ForegroundColor Red; exit 1 }
 
+# fastboot and adb talk on stderr. With output redirected, Windows PowerShell 5.1
+# turns that into a terminating error under 'Stop', so relax it for native calls.
+function Native {
+    $ErrorActionPreference = 'Continue'
+    $exe = $args[0]; $rest = @($args | Select-Object -Skip 1)
+    & $exe @rest 2>&1 | ForEach-Object { "$_" }
+}
+
 function FB {
     param([Parameter(ValueFromRemainingArguments = $true)][string[]]$FbArgs)
     Write-Host "  + fastboot $($FbArgs -join ' ')" -ForegroundColor DarkGray
-    & $FB @FbArgs 2>&1 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+    Native $FB @FbArgs | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
     if ($LASTEXITCODE -ne 0) { Die "fastboot $($FbArgs -join ' ') failed (exit $LASTEXITCODE)" }
 }
 
 function GetVar ($name) {
-    $out = & $FB getvar $name 2>&1 | Out-String
+    $out = Native $FB getvar $name | Out-String
     if ($out -match "$([regex]::Escape($name)):\s*(\S+)") { return $Matches[1] }
     return $null
 }
@@ -56,7 +64,7 @@ if (-not (Test-Path $Super)) { Die "super image not found: $Super" }
 if (-not $FwDir) { $FwDir = Split-Path -Parent (Resolve-Path -LiteralPath $Super).ProviderPath }
 
 Say "== preflight =="
-$devices = (& $FB devices 2>&1 | Out-String).Trim()
+$devices = (Native $FB devices | Out-String).Trim()
 if (-not $devices) { Die 'no fastboot device detected. Is the phone in bootloader mode?' }
 Write-Host "  device : $devices"
 
@@ -158,7 +166,7 @@ foreach ($f in 'vbmeta.img', 'vbmeta_system.img', 'vbmeta_vendor.img') {
 
 # ---------------------------------------------------------------- flash
 Say '== clearing any pending virtual A/B snapshot =='
-& $FB snapshot-update cancel 2>&1 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+Native $FB snapshot-update cancel | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
 
 Say '== erasing super and re-entering bootloader =='
 FB erase super
@@ -168,7 +176,7 @@ Say '   waiting for the device to re-enumerate...'
 $deadline = (Get-Date).AddSeconds(120)
 do {
     Start-Sleep -Seconds 2
-    $seen = (& $FB devices 2>&1 | Out-String).Trim()
+    $seen = (Native $FB devices | Out-String).Trim()
     if ($seen) { Write-Host "   back: $seen"; break }
 } while ((Get-Date) -lt $deadline)
 if (-not $seen) { Die 'device did not come back to bootloader within 120s' }
@@ -232,18 +240,18 @@ FB reboot
 $adb = Join-Path (Split-Path $FB) 'adb.exe'
 if (Test-Path $adb) {
     Say '== waiting for boot to apply first-boot settings =='
-    & $adb wait-for-device 2>&1 | Out-Null
+    Native $adb wait-for-device | Out-Null
     $ok = $false
     foreach ($i in 1..40) {
         Start-Sleep -Seconds 10
-        $bc = (& $adb shell getprop sys.boot_completed 2>&1 | Out-String).Trim()
+        $bc = (Native $adb shell getprop sys.boot_completed | Out-String).Trim()
         if ($bc -eq '1') { $ok = $true; break }
         Write-Host "  still booting ($($i * 10)s)..." -ForegroundColor DarkGray
     }
     if ($ok) {
-        & $adb shell settings put system peak_refresh_rate 120 2>&1 | Out-Null
-        & $adb shell settings put system min_refresh_rate 60   2>&1 | Out-Null
-        $rate = (& $adb shell dumpsys SurfaceFlinger 2>&1 | Select-String -Pattern 'renderRate=' | Select-Object -First 1)
+        Native $adb shell settings put system peak_refresh_rate 120 | Out-Null
+        Native $adb shell settings put system min_refresh_rate 60   | Out-Null
+        $rate = (Native $adb shell dumpsys SurfaceFlinger | Select-String -Pattern 'renderRate=' | Select-Object -First 1)
         Write-Host "  refresh rate: $($rate -replace '.*renderRate=', '')" -ForegroundColor Green
     } else {
         Warn '  device did not report boot_completed; set refresh rate manually in Settings.'

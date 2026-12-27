@@ -471,6 +471,42 @@ class Bridge:
         self.save()
 
 
+def relax_daemons(work, log):
+    """Make every non-app domain permissive.
+
+    The 9 Pro's Android 11 vendor under BrinaOS's 6.18 kernel relies on
+    androidboot.selinux=permissive: sysfs nodes moved, vendor_dsp_device and
+    firmware are unlabelled for it. BrinaOS's init honours that switch, a user
+    build of HyperOS's init does not. Enforcing gives 0% battery, no sensors and
+    no firmware loading. Apps (untrusted, privileged, isolated, sdk) stay
+    enforcing; the few app domains that drive hardware do not.
+    """
+    text = {}
+    for d in ("system/system", "system_ext", "product", "vendor", "odm"):
+        for f in glob.glob(os.path.join(work, d, "etc/selinux", "*.cil")):
+            if "debug" not in os.path.basename(f):
+                text[f] = _read(f)
+        for f in glob.glob(os.path.join(work, d, "etc/selinux/mapping/30.0.cil")):
+            text[f] = _read(f)
+    every = "\n".join(text.values())
+    types = set(re.findall(r"^\(type ([^\s()]+)\)", every, re.M))
+
+    def members(attr):
+        out = set()
+        for m in re.findall(r"\(typeattributeset %s \(([^()]*)\)\)" % attr, every):
+            out |= set(m.split())
+        return out
+    hardware_apps = {"nfc", "bluetooth", "radio", "system_app"}
+    done = set(re.findall(r"^\(typepermissive ([^\s()]+)\)", every, re.M))
+    relaxed = sorted((members("domain") & types) - (members("appdomain") - hardware_apps) - done)
+    if not {"kernel", "init", "system_server"} <= set(relaxed):
+        raise BridgeError("could not work out the policy's daemon domains")
+    path = os.path.join(work, "system_ext/etc/selinux/system_ext_sepolicy.cil")
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("\n;; op9p port: see relax_daemons()\n" + "\n".join("(typepermissive %s)" % t for t in relaxed) + "\n")
+    log("      sepolicy: %d system and hardware daemons permissive, apps stay confined" % len(relaxed))
+
+
 def compile_sepolicy(work, hw, secilc, log):
     """Compile the policy the way init will, so a bad mapping fails here and
     not as a bootloop. Returns True when it compiled, None when not checkable."""

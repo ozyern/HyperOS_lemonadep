@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- HyperOS (lock screen, power key, services) starts com.android.camera by name.
+     MIUI Camera cannot run on this vendor, so this forwards to OplusCamera.
+     Priority -10 keeps implicit intents going straight to OplusCamera. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.android.camera" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35" />
+    <queries><package android:name="com.oplus.camera" /></queries>
+    <application android:label="Camera" android:hasCode="true"
+        android:directBootAware="true" android:allowBackup="false">
+        <activity android:name="com.android.camera.Camera" android:exported="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:showWhenLocked="true" android:excludeFromRecents="true"
+            android:noHistory="true" android:taskAffinity="">
+            <intent-filter android:priority="-10">
+                <action android:name="android.media.action.STILL_IMAGE_CAMERA" />
+                <action android:name="android.media.action.STILL_IMAGE_CAMERA_SECURE" />
+                <action android:name="android.media.action.VIDEO_CAMERA" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter android:priority="-10">
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+        <activity-alias android:name="com.android.camera.VoiceCamera" android:exported="true"
+            android:targetActivity="com.android.camera.Camera" />
+    </application>
+</manifest>

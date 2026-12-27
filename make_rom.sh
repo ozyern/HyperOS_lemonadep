@@ -15,8 +15,9 @@
 #   ./make_rom.sh "" <hyperos-donor>               # ColorOS side from $BRINA (~/BrinaOS)
 #   SKIP_PORT=1 ./make_rom.sh                      # repack super only
 #   EXTRACT_ONLY=1 ./make_rom.sh ...               # just fill the input cache
-#   DEBLOAT=1                                      # drop product/data-app
+#   DEBLOAT=1                                      # drop all of product/data-app
 #   RELEASE=1                                      # authenticated adb, not debuggable
+#   NO_CAMERA=1                                    # keep MIUI Camera, skip Camera 7
 #   DENSITY=560                                    # override the logical density
 #   OTATOOLS=dir                                   # aapt2, apksigner, secilc, simg2img
 #
@@ -89,7 +90,7 @@ banner
 BRINA=${BRINA:-$HOME/BrinaOS}
 COS=${1:-${COS:-$BRINA/out/target/product/OnePlus9Pro/IMAGES}}
 DONOR=${2:-${DONOR:-}}
-export OTATOOLS=${OTATOOLS:-$BRINA/otatools}
+export BRINA OTATOOLS=${OTATOOLS:-$BRINA/otatools}
 WORK=${WORK:-$B/work_cos}
 RUNS=${RUNS:-$B/out_hos}
 OUT=${OUT:-}
@@ -106,7 +107,7 @@ FW_PARTS="boot dtbo vendor_boot vbmeta vbmeta_system vbmeta_vendor"
 # my_stock is 2.8 GB of ColorOS APKs that a HyperOS system never uses, and the
 # port does not fit in super with it; rebuild it as a skeleton keeping
 # build.prop + etc/ + applist so its ro.oplus.version.* props survive.
-STUB_PARTS=${STUB_PARTS:-my_stock}
+STUB_PARTS=${STUB_PARTS:-my_stock my_product}
 PASSTHRU="my_product my_engineering my_stock my_carrier my_region my_bigball my_heytap my_manifest my_company my_preload"
 
 [ -e "$COS" ] || die "ColorOS side not found: $COS" \
@@ -117,7 +118,7 @@ if [ -z "${SKIP_PORT:-}${EXTRACT_ONLY:-}" ]; then
   [ -e "$DONOR" ] || die "HyperOS donor not found: $DONOR" \
     "arg 2 takes an OTA zip, a fastboot .tgz, a payload.bin, or a dir of images."
 fi
-for t in python3 unzip zip readelf bc; do
+for t in python3 unzip zip readelf bc java; do
   command -v "$t" >/dev/null || die "missing host tool: $t" "run ./requirements.sh"
 done
 
@@ -202,7 +203,7 @@ if [ -z "${SKIP_PORT:-}" ]; then
   python3 "$B/port.py" \
     --stock "$B/cos_stock" --hyperos "$DONOR" \
     --bridge "$COS" --work "$WORK" --out "$OUT" --no-zip --skip-hw-pack \
-    ${DENSITY:+--density "$DENSITY"} ${DEBLOAT:+--debloat} ${RELEASE:+--no-debuggable}
+    ${DENSITY:+--density "$DENSITY"} ${DEBLOAT:+--debloat} ${NO_CAMERA:+--no-camera} ${RELEASE:+--no-debuggable}
 fi
 
 # What port.py found in the donor; runs from before HyperOS 4 have no such file.

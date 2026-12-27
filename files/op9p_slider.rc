@@ -1,0 +1,11 @@
+# Runs in KernelSU's domain: no stock domain may read this input node and call
+# the audio service. Without KernelSU init refuses to start it, nothing else.
+service op9p_slider /system/bin/sh /system_ext/bin/op9p_slider.sh
+    class late_start
+    user root
+    group root input
+    seclabel u:r:ksu:s0
+    disabled
+
+on property:sys.boot_completed=1
+    start op9p_slider

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- OplusCamera opens photos only in com.coloros.gallery3d. Forward to HyperOS's gallery. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.coloros.gallery3d" android:versionCode="2" android:versionName="1.1">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35" />
+    <queries>
+        <package android:name="com.miui.gallery" />
+        <package android:name="com.google.android.apps.photos" />
+    </queries>
+    <application android:label="Gallery" android:hasCode="true" android:allowBackup="false">
+        <!-- The camera reads this at start and crashes if there is no meta-data -->
+        <meta-data android:name="isSupportAIIDPhoto" android:value="false" />
+        <activity android:name="com.coloros.gallery3d.Review" android:exported="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true" android:noHistory="true">
+            <intent-filter android:priority="-10">
+                <action android:name="com.android.camera.action.REVIEW" />
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

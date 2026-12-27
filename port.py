@@ -8,6 +8,8 @@ comes from the donor HyperOS ROM.
 Donors: HyperOS 3 (Android 15/16) and HyperOS 4 (Android 17), global or CN.
 Android 17 donors need --bridge, see lib/legacy_bridge.py.
 
+With --bridge it also installs ColorOS's camera, see lib/camera7.py.
+
 This intentionally avoids OnePlus 13-specific display/FOD/attestation patches.
 Target-specific hardware quirks should be added as overlays under RES/ only
 when verified on the OnePlus 9 Pro.
@@ -30,6 +32,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "lib"))
 import payload_extractor  # noqa: E402
 from erofs_config import sync_config  # noqa: E402
+import adreno_fix  # noqa: E402
+import camera7  # noqa: E402
 import legacy_bridge  # noqa: E402
 import lp  # noqa: E402
 
@@ -45,6 +49,7 @@ MKFS = os.path.join(EROFS_BIN, "mkfs.erofs")
 EXTRACT = os.path.join(EROFS_BIN, "extract.erofs")
 FIXES_DIR = os.path.join(HERE, "fixes")
 BRIDGE_PARTS = ("system", "system_ext", "product")
+CAMERA_PART = "my_product"  # ColorOS's camera app lives here
 # QHD+ panel. A 1080p/1.2K donor's own density would render everything tiny.
 DEFAULT_DENSITY = 560
 REGIONS = {"MI": "Global", "EU": "EEA", "IN": "India", "ID": "Indonesia", "RU": "Russia",
@@ -289,7 +294,10 @@ def copy_tree(src, dst):
         target = dst if rel == "." else os.path.join(dst, rel)
         os.makedirs(target, exist_ok=True)
         for fn in files:
-            shutil.copy2(os.path.join(base, fn), os.path.join(target, fn))
+            out = os.path.join(target, fn)
+            if os.path.islink(out):  # replace the link, not what it points at
+                os.remove(out)
+            shutil.copy2(os.path.join(base, fn), out)
 
 
 def prop_append(path, block, header=None):
@@ -478,6 +486,17 @@ def apply_display_fixes(work):
             with io.open(path, "w", encoding="utf-8") as fh:
                 fh.write(text)
 
+    # miui.util.FeatureParser opens <ro.product.device>.xml and silently uses no
+    # features at all when it is missing. The device is not the donor's here: odm
+    # imports my_manifest (OnePlus9Pro); without that, the vendor's name is used.
+    donor_xml = sorted(f for f in os.listdir(feat_dir) if f.endswith(".xml"))
+    if len(donor_xml) == 1:
+        for device in ("OnePlus9Pro", "lahaina"):
+            shutil.copy2(os.path.join(feat_dir, donor_xml[0]), os.path.join(feat_dir, device + ".xml"))
+        log("      %s also installed as OnePlus9Pro.xml and lahaina.xml" % donor_xml[0])
+    else:
+        log("      WARNING: %d device_features files; none installed for OnePlus9Pro" % len(donor_xml))
+
 
 BIOMETRIC_FEATURES_XML = """<?xml version="1.0" encoding="utf-8"?>
 <!-- Added by the OP9P port.
@@ -524,17 +543,22 @@ def build_overlay(src, work):
 
 
 def install_overlays(work):
-    """Install our own RRO overlays into system_ext/overlay.
+    """Install our own RRO overlays into the partition that outranks the others.
 
-    Static RRO priority is by partition (system < vendor < odm < product <
-    system_ext), so an overlay here outranks every HyperOS overlay -- including
-    DevicesAndroidOverlay in /product, which is what buries the correct cutout.
-    /system_ext is a system partition, so a self-signed RRO is accepted there.
+    Static RRO priority goes by partition first. AOSP ends with system_ext, but
+    HyperOS 4 ships product/overlay/partition_order.xml, which ends with product:
+    there DevicesOverlay (13 Ultra corner art, camera hole included) beats
+    anything in system_ext. A self-signed RRO is accepted on both.
 
     A prebuilt overlays/<name>/*.apk is used as is; otherwise it is built from
     source with aapt2 + apksigner from PATH or $OTATOOLS.
     """
-    dst = os.path.join(work, "system_ext", "overlay")
+    top = "system_ext"
+    order = os.path.join(work, "product", "overlay", "partition_order.xml")
+    if os.path.exists(order):
+        text = re.sub(r"<!--.*?-->", "", read_text(order), flags=re.S)
+        top = (re.findall(r'partition name="(\w+)"', text) or [top])[-1]
+    dst = os.path.join(work, top, "overlay")
     for src in sorted(glob.glob(os.path.join(OVERLAYS_DIR, "*", ""))):
         src = src.rstrip("/")
         apks = sorted(glob.glob(os.path.join(src, "**", "*.apk"), recursive=True))
@@ -549,7 +573,7 @@ def install_overlays(work):
         os.makedirs(dst, exist_ok=True)
         for apk in apks:
             shutil.copy2(apk, os.path.join(dst, os.path.basename(apk)))
-            log("      installed system_ext/overlay/" + os.path.basename(apk))
+            log("      installed %s/overlay/%s" % (top, os.path.basename(apk)))
 
 
 def apply_biometric_features(work):
@@ -575,6 +599,74 @@ def apply_market_name(system_bp, prod_bp, name="OnePlus 9 Pro"):
             prop_set(bp, "ro.product.marketname", name)
             prop_set(bp, "ro.vendor.oplus.market.name", name)
     log("      ro.product.marketname = " + name)
+
+
+# The optical sensor under the panel, from the vendor's own
+# persist.vendor.fingerprint.optical.* (centre 272 px above the bottom edge,
+# icon 248 px): top-left corner and size on the 1440x3216 panel.
+FINGERPRINT_PROPS = {
+    "ro.hardware.fp.fod": "true",
+    "persist.vendor.sys.fp.vendor": "goodix_fod",
+    "persist.vendor.sys.fp.fod.location.X_Y": "596,2820",
+    "persist.vendor.sys.fp.fod.size.width_height": "248,248",
+}
+
+
+def apply_hardware(work, prod_bp):
+    """In-display fingerprint position and the alert slider."""
+    for key, value in FINGERPRINT_PROPS.items():
+        prop_set(prod_bp, key, value)
+    log("      fingerprint: optical, under the display at 596,2820 (248x248)")
+    src = os.path.join(HERE, "files")
+    for name, rel in (("op9p_slider.sh", "bin"), ("op9p_slider.rc", "etc/init"),
+                      ("op9p_charge.sh", "bin"), ("op9p_charge.rc", "etc/init")):
+        dst = os.path.join(work, "system_ext", rel)
+        os.makedirs(dst, exist_ok=True)
+        shutil.copy2(os.path.join(src, name), dst)
+    log("      alert slider service: silent / vibrate / ring")
+    log("      charging service: SUPERVOOC shows as HyperCharge")
+    # At 1 HyperOS drops the camera cutout and cuts the clock in half. Qualcomm's
+    # display script sets it on every SM8350 at boot, after build.prop is read.
+    prop_set(prod_bp, "vendor.display.disable_rounded_corner", "0")
+    for part in ("product", "system_ext", "vendor"):
+        script = os.path.join(work, part, "bin", "init.qti.display.sh")
+        if os.path.exists(script):
+            with open(script, encoding="utf-8") as fh:
+                text = fh.read()
+            with open(script, "w", encoding="utf-8") as fh:
+                fh.write(text.replace("disable_rounded_corner 1", "disable_rounded_corner 0"))
+    # "Model name" in Settings > Detailed info and specs
+    prop_set(prod_bp, "ro.product.cert", TARGET_NAME)
+    fix_vulkan(work, prod_bp)
+
+
+def fix_vulkan(work, prod_bp):
+    """The launcher crashes in the vendor's Vulkan driver, see lib/adreno_fix.py."""
+    path = os.path.join(work, "vendor", "lib64", "hw", "vulkan.adreno.so")
+    try:
+        with open(path, "rb") as fh:
+            fixed = adreno_fix.patch(fh.read())
+    except (OSError, adreno_fix.AdrenoError) as e:
+        # Without the fix, at least skip the pass that crashes most often
+        prop_set(prod_bp, "persist.sys.rtc.onscreen_backdrop", "0")
+        log("      WARNING: Vulkan driver not patched (%s); the launcher may crash" % e)
+        return
+    if fixed:
+        with open(path, "wb") as fh:
+            fh.write(fixed)
+    log("      Vulkan driver: launcher crash fixed")
+
+
+def fix_usb_modes(work):
+    """Xiaomi's init only completes "file transfer" when its own bootloader set
+    ro.boot.ramdump. Without it sys.usb.state never follows and USB goes dead."""
+    path = os.path.join(work, "system", "system", "etc", "init", "hw", "init.usb.configfs.rc")
+    text = read_text(path)
+    fixed = text.replace(" && property:ro.boot.ramdump=disable", "")
+    if fixed != text:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(fixed)
+        log("      USB: file transfer no longer waits for Xiaomi's bootloader")
 
 
 APPS_DIR = os.path.join(HERE, "apps")
@@ -655,6 +747,10 @@ def assemble(work, mi_ext_dir, density=None, debuggable=True):
     log("[9] setting the marketing name")
     apply_market_name(system_bp, prod_bp)
 
+    log("[9b] 9 Pro hardware: fingerprint and alert slider")
+    apply_hardware(work, prod_bp)
+    fix_usb_modes(work)
+
     log("[10] bundling extra apps")
     bundle_extra_apps(work)
 
@@ -685,6 +781,31 @@ def rom_info(work):
     }
 
 
+# Always dropped: Xiaomi's shop, community, ads and media apps. Nothing in the
+# system depends on them, and the Play Store has them all.
+BLOAT = (
+    "data-app/XMRemoteController",         # Mi Remote
+    "data-app/MISTORE_OVERSEA",            # Mi Store
+    "priv-app/MIUIVideoPlayer",            # Mi Video
+    "data-app/MICOMMUNITY_OVERSEA",        # Xiaomi Community
+    "data-app/MIDrop",                     # ShareMe
+    "data-app/GlobalWPSLITE",              # Mi Doc Viewer
+    "data-app/GoogleNews_arm64_xxxhdpi",   # Google News
+    "data-app/MiGalleryLockScreenGlobalOs4",  # Wallpaper Carousel
+    "priv-app/MIBrowserGlobal_builtin_before_2021",  # Mi Browser
+    "app/GameCenterGlobal",                # Game Center
+    "app/MIUIMiPicks",                     # GetApps
+)
+
+
+def drop_bloat(work):
+    for rel in BLOAT:
+        path = os.path.join(work, "product", rel)
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+            log("      removed product/" + rel)
+
+
 def debloat(work):
     """Drop /product/data-app: preloads the user can uninstall anyway."""
     path = os.path.join(work, "product", "data-app")
@@ -697,6 +818,24 @@ def debloat(work):
 
 
 def apply_res(work, res_dir):
+    # RES/ carries an Android 13 stub that skips setup. HyperOS 4's own wizard
+    # runs in the system uid and works on ports, so Android 17 donors keep it.
+    keep = os.path.join(work, "system_ext", "priv-app", "Provision")
+    saved = keep + ".donor"
+    sdk = legacy_bridge.get_prop(os.path.join(work, "system", "system", "build.prop"), "ro.build.version.sdk")
+    own_wizard = int(sdk or 0) >= 37 and os.path.isdir(keep)
+    if own_wizard:
+        os.rename(keep, saved)
+    try:
+        _apply_res(work, res_dir)
+    finally:
+        if own_wizard:
+            shutil.rmtree(keep, ignore_errors=True)
+            os.rename(saved, keep)
+            log("      kept HyperOS's own setup wizard")
+
+
+def _apply_res(work, res_dir):
     if not os.path.isdir(res_dir):
         return
     log("[RES] applying user/device overlays")
@@ -736,6 +875,8 @@ def main(argv=None):
     ap.add_argument("--bridge", metavar="DIR",
                     help="dir with the BrinaOS system/system_ext/product images; supplies "
                          "what an Android 17 donor lacks for this vendor")
+    ap.add_argument("--no-camera", dest="camera", action="store_false",
+                    help="keep the donor's camera app instead of ColorOS's Camera 7")
     ap.add_argument("--skip-hw-pack", action="store_true",
                     help="do not repack vendor/odm; the caller ships the pristine images")
     ap.add_argument("--skip-policy-check", action="store_true",
@@ -783,14 +924,21 @@ def main(argv=None):
         hw = get_required_images(args.bridge, None, BRIDGE_PARTS, "bridge")
         os.makedirs(bridge_dir)
         jobs += [(hw[p], bridge_dir) for p in BRIDGE_PARTS]
+        cam_img = os.path.join(args.bridge, CAMERA_PART + ".img")
+        if args.camera and os.path.exists(cam_img):
+            jobs.append((cam_img, bridge_dir))
+        elif args.camera:
+            die("no %s.img next to the bridge images; use --no-camera to build without "
+                "ColorOS's camera" % CAMERA_PART)
     unpack_all(jobs)
     validate_target(work, args.skip_target_check)
     stock_density = detect_stock_density(work)
 
     density = args.density or stock_density or DEFAULT_DENSITY
     assemble(work, mi_ext_dir, density=density, debuggable=args.debuggable)
+    log("[12] debloating")
+    drop_bloat(work)
     if args.debloat:
-        log("[12] debloating")
         debloat(work)
 
     info = rom_info(work)
@@ -799,9 +947,15 @@ def main(argv=None):
         log("[13] bridging Android %s to the VNDK 30 vendor" % info["android"])
         try:
             legacy_bridge.Bridge(work, bridge_dir, log).run()
+            if args.camera:
+                log("[14] installing ColorOS's camera")
+                prod_bp = os.path.join(work, "product", "etc", "build.prop")
+                for key, value in sorted(camera7.install(work, bridge_dir, otatool, log).items()):
+                    prop_set(prod_bp, key, value)
+            legacy_bridge.relax_daemons(work, log)
             if not args.skip_policy_check:
                 legacy_bridge.compile_sepolicy(work, bridge_dir, otatool("secilc"), log)
-        except legacy_bridge.BridgeError as e:
+        except (legacy_bridge.BridgeError, camera7.CompatError) as e:
             die(str(e))
         shutil.rmtree(bridge_dir)
     elif int(info["sdk"] or 0) >= 37:
